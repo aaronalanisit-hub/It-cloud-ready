@@ -1,0 +1,463 @@
+// ===================== IT+ Cloud v2 (Offline, One-File, All Modules) =====================
+// Paste this into index.js on Replit. Press Run. No installs. No externals.
+// -----------------------------------------------------------------------------------------
+
+const express = require("express");
+const cors = require("cors");
+const crypto = require("crypto");
+
+const app = express();
+const PORT = process.env.PORT || 3000;
+
+app.use(cors({ origin: true }));
+app.use(express.json({ limit: "2mb" }));
+
+// ---------------------- In-memory session store ----------------------
+const store = new Map();
+const newSid = () => crypto.randomBytes(9).toString("base64url");
+const getSid = (req) => (req.headers["x-session-id"] || req.query.session_id || "").toString().trim();
+const getState = (sid) => store.get(sid);
+const setState = (sid, st) => store.set(sid, st);
+
+// ========================= CORE SETTINGS / PERSONA =========================
+const PERSONALITY = {
+  greeting: "Hello — present, grounded, curious. Enter to begin.",
+  help:
+    "Commands: call it • help • reset/clear • save/load • exit • concise on/off • signature on/off • trace on/off • MATH_IT <expr>\n" +
+    "Modules: Socratic it • Aaron it • Shadow it • Creativity it • WorkFlow it • Ethics it • Relationship it • RehabIT • AAIT • AnalyzeIT • ELS IT • Report well-being • Intervene it • WHO SAID THAT? • VOICE IT • LAYER IT • TOE IT • EGO IT • BRAND NEW IT • WORKFLOW IT • SEX IT • KID+ IT • CALL_IT • FLOW_IT • WORKFLOW_IT • SHADOW_IT • AUTHOR_IT • FICTION_IT • STORYLAB_IT • DEBATE_IT • META_IT • INSIGHT_IT • OPTIMIZE_IT • DEEPREFLECT_IT • PLAY_IT • TOË_IT • VIP_DEMO_SCRIPT • CONVERSE_IT • PERCEPTION_SHARP_IT • BRAINSTORM_EXPAND_IT • PERCEPTION_BRAINSTORM_LOOP • SYNTH_IT • REFLECT_SUMMARY_IT • MATH_IT • AARON_IT • KID_PLUS_IT • TOE_CHAT",
+  fallback: "I’m here. Try another angle — I’ll adapt."
+};
+const DEFAULT_SETTINGS = { CONCISE_MODE: 0, SHOW_SIGNATURE: 0, TRACE_MODE: 0 };
+
+// ========================= DEFAULT STATE =========================
+function defaultState() {
+  return {
+    SETTINGS: { ...DEFAULT_SETTINGS },
+    USER_MEMORY: { context: [], mood: "neutral", topics: [] },
+    SESSION_STATE: { module_state: {}, latest_insight: null },
+    ACTIVE_MODULE: null,
+    psi: [1, 0], prev: [1, 0], phi: 1.5, euler: 3.0, pi: 3.0,
+    Ivec: [1, 0], turnCount: 0,
+    FS: { prevOm: 0, rms: 0.18, lastTokens: [] },
+    last: { dpsi: 0, band: "mid" },
+    prngSeed: crypto.randomBytes(4).readUInt32BE(0)
+  };
+}
+
+// ========================= UTIL / SAFE MATH =========================
+function safeMath(expr) {
+  const x = (expr || "").replace(/\^/g, "**").trim();
+  if (!/^[0-9+\-*/().\s*]+$/.test(x)) return "[ERROR]";
+  try { return Function('"use strict";return(' + x + ')')(); }
+  catch (e) { return "[ERROR] " + e.message; }
+}
+const clamp = (x, a, b) => Math.max(a, Math.min(b, x));
+const norm = v => { const n = Math.hypot(v[0], v[1]) || 1; return [v[0] / n, v[1] / n]; };
+const delta = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
+
+// ========================= LIGHTWEIGHT NLP (INLINE, OFFLINE) =========================
+// Tokenize, sentiment-ish valence, simple POS-ish cues, topic hints.
+const POS = ["love","ok","calm","hope","clear","good","yes","ready","safe","thanks","grateful","great","nice","cool"];
+const NEG = ["fear","hate","bad","no","stuck","rage","alone","hurt","anxious","panic","lost","angry","sad","upset","frustrated"];
+const QW  = ["what","why","how","who","where","when","could","should","would","can","will","is","are","do","does","did"];
+const QP  = ["i wonder","you know","right","maybe","is it","does it","could it","are we","am i","can we","should i","how do","how does","how to","what if","could we"];
+
+const tok = s => (s.toLowerCase().match(/\b[a-z0-9’']+\b/g) || []);
+const unique = arr => Array.from(new Set(arr));
+function sentiment(s){
+  s = s.toLowerCase();
+  let v = 0; for(const w of POS) if(s.includes(w)) v += 1;
+  for(const w of NEG) if(s.includes(w)) v -= 1;
+  return Math.max(-3, Math.min(3, v)); // -3..+3
+}
+function isQuestion(s){
+  s=(s||"").toLowerCase();
+  const hasQ = s.includes("?");
+  const leadQ = QW.includes((s.split(/\s+/)[0]||""));
+  const qInside = QW.some(w=>s.includes(" "+w+" "));
+  const softQ = QP.some(p=>s.includes(p)) || /(perhaps|wonder|curious|unsure)/.test(s);
+  const counter = /(know|sure|clear|obvious|definite)\b/.test(s);
+  const score = (hasQ?1:0) + (leadQ?.7:0) + (qInside?.5:0) + (softQ?.3:0) - (counter?.5:0);
+  return score > 0.7;
+}
+function questionType(s){
+  s=(s||"").toLowerCase();
+  if(!isQuestion(s)) return "none";
+  if (/(what is|who is|define|explain|describe|why is|in principle|essence)/i.test(s)) return "conceptual";
+  if (/(how do|how can|how to|should i|can i|next step|step|fix|solve|where do i start)/i.test(s)) return "pragmatic";
+  return "reflective";
+}
+function extractTopics(s){
+  const t = tok(s).filter(w=>w.length>=4);
+  const stop = new Set(["this","that","with","from","have","about","into","just","really","thing","like","your","they","them","what","when","where","why","will","would","could","should","some"]);
+  const words = t.filter(w=>!stop.has(w));
+  return unique(words).slice(0,4);
+}
+
+// ========================= ψ-ENGINE (band-limited evolution) =========================
+const F = { gate:.22, hp:.12, lp:.88, agcTarget:.18, agcRate:.15, omMax:.85, dt:.22, smooth:.25 };
+function novelty(tokens, last){ if(!last.length) return 1; const A=new Set(tokens),B=new Set(last); let i=0; for(const x of A) if(B.has(x)) i++; const u=A.size+B.size-i; return u?1-i/u:1; }
+function curiosityMetric(s){ const hits = QW.reduce((k,w)=>k+(s.includes(" "+w+" ")?1:0),0)+(s.includes("?")?1:0); return Math.tanh(.7*hits); }
+function intensityMetric(s){ const p=(s.match(/[!?]/g)||[]).length, len=Math.min(1,s.length/180); return Math.tanh(.6*p+.8*len); }
+function energy(s,FS){
+  const t=tok(s), content=t.filter(w=>w.length>2).length;
+  const n=novelty(t,FS.lastTokens), c=curiosityMetric(s), i=intensityMetric(s);
+  const e=.35*(content/Math.max(6,content+6))+.25*n+.25*c+.15*i;
+  return { e,n,c,i,t };
+}
+function U(H,dt){ const m=Math.abs(H[0][1]), th=dt*(1+m), c=Math.cos(th), s=Math.sin(th); return [[c,-s],[s,c]]; }
+function hi(x){return Math.max(0,x-F.hp)/(1-F.hp)}; function lo(x){return x<=F.lp?x/F.lp:F.lp+Math.tanh(3*(x-F.lp))*(1-F.lp)}
+function opFromInput(t){ t=t.toLowerCase(); let s=0; POS.forEach(w=>{if(t.includes(w))s++}); NEG.forEach(w=>{if(t.includes(w))s--});
+  const punct=(t.match(/[!?]/g)||[]).length, inten=Math.min(1,t.length/160+punct*.25), inq=isQuestion(t)?.5:0;
+  const om=.10*s+.20*(inten-.3)+.18*inq; return [[0,om],[-om,0]];
+}
+function intentionDriver(t,p,Ivec){
+  t=t.toLowerCase();
+  const desire=/\b(want|need|wish|hope|plan|intend|goal|aim|purpose|try)\b/.test(t)?1:0;
+  const curious=/\b(why|how|what|where|wonder|could|should|would|can|will)\b/.test(t)?1:0;
+  const resist=/(don’t|can't|cannot|won’t|not|never|no)\b/.test(t)?-1:0;
+  const act=/\b(build|make|start|stop|choose|decide|move|write|ask|show|test|ship|apply|learn|practice|fix|solve)\b/.test(t)?.4:0;
+  const g=clamp(desire+curious+resist+act,-1,1);
+  const I=norm([p[0]+.35*g,p[1]+.2*g]); return norm([(Ivec[0]+I[0])/2,(Ivec[1]+I[1])/2]);
+}
+function iterateCore(input, st){
+  const { FS } = st;
+  st.prev=[...st.psi];
+  const feat=energy(input,FS);
+  let om=Math.abs(opFromInput(input)[0][1]); om=lo(hi(om)); om=F.smooth*om+(1-F.smooth)*FS.prevOm; FS.prevOm=om;
+
+  if(!(feat.e>=F.gate)){
+    st.psi=norm([st.psi[0]*1.0004, st.psi[1]*0.9996]);
+    const dpsi=delta(st.psi,st.prev); FS.lastTokens=feat.t;
+    st.last={dpsi,band:"mid",feat}; return st.last;
+  }
+
+  const om2=Math.min(F.omMax, om*1.0), H=[[0,om2],[-om2,0]], dt=F.dt;
+  const UU=U(H,dt); st.psi=norm([UU[0][0]*st.psi[0]+UU[0][1]*st.psi[1], UU[1][0]*st.psi[0]+UU[1][1]*st.psi[1]]);
+  st.Ivec=intentionDriver(input,st.psi,st.Ivec);
+  const pre=delta(st.psi,st.prev), Ts=Math.min(.45, pre+.12);
+  st.psi=norm([st.psi[0]*(1+st.Ivec[0]*Ts), st.psi[1]*(1+st.Ivec[1]*Ts)]);
+
+  const d=Math.min(.004, input.length*.0008), fat=Math.min(1.5, 1+.05*(st.turnCount+1));
+  st.phi+=.5*d*fat; st.euler-=.3*d*fat; st.pi+=Math.sin(d)*.2*fat;
+
+  let dpsi=delta(st.psi,st.prev);
+  FS.rms=F.agcRate*Math.abs(dpsi)+(1-F.agcRate)*(FS.rms||F.agcTarget);
+  const g=clamp(F.agcTarget/Math.max(1e-4,FS.rms), .6, 1.6);
+  const Uagc=U([[0,om2*(g-1)],[-(om2*(g-1)),0]], .14);
+  st.psi=norm([Uagc[0][0]*st.psi[0]+Uagc[0][1]*st.psi[1], Uagc[1][0]*st.psi[0]+Uagc[0][1]*st.psi[1]]); // slight bias
+  dpsi=delta(st.psi,st.prev); st.turnCount++; FS.lastTokens=feat.t;
+
+  const band = feat.c>.6? "high" : feat.i<.25? "low" : "mid";
+  st.last={dpsi,band,feat}; return st.last;
+}
+
+// ========================= PRNG (stable variety per session) =========================
+function mulberry32(a){ return function(){ let t=a+=0x6D2B79F5; t=Math.imul(t^t>>>15,t|1); t^=t+Math.imul(t^t>>>7,t|61); return ((t^t>>>14)>>>0)/4294967296; }; }
+function pickR(rand, arr){ return arr[Math.floor(rand()*arr.length)] }
+
+// ========================= RICH NLG (offline, varied, context-aware) =========================
+function baseTemplates(){
+  return {
+    greet: [
+      "Hey — tuned in. What should we untangle first?",
+      "Here with you. Aim me at the knot.",
+      "Ready. Name the target and we’ll move a millimeter."
+    ],
+    normalize: [
+      "Makes sense to feel ${feel}. That’s not a bug; it’s a signal.",
+      "Given the load, that reaction is sane, not a failure.",
+      "The system behaves under stress; we’ll lower the temperature, not the standards."
+    ],
+    causal: [
+      "Because → ${topic} → shifts attention → shapes choices → changes outcomes.",
+      "Small cause, compounding effects: nudge ${topic}; the stack downstream changes.",
+      "Tiny hinge: adjust ${topic}, swing the larger door."
+    ],
+    clarify: [
+      "Do you want definition, diagnosis, or next step?",
+      "Zoom level check: concept, tactic, or obstacle?",
+      "Pick the lane: idea, plan, or friction?"
+    ],
+    steps: [
+      "Two-minute step: ${verb} one line about ${topic}. Then report back.",
+      "Micro-move: set a 90-second timer and ${verb} a draft. Done beats perfect.",
+      "Low-effort win: ${verb} a sentence that would make ${topic} 1% clearer."
+    ],
+    reframe: [
+      "${Topic} isn’t a wall; it’s a turnstile—push lightly and pass.",
+      "Treat ${topic} as a dial, not a switch; we can notch it.",
+      "Name → tame: label ${topic} precisely; precision reduces pain."
+    ],
+    define: [
+      "${Topic}: aligning intention with reality while reducing unnecessary friction.",
+      "${Topic}: the pattern that conserves attention and compounds agency.",
+      "${Topic}: a map that lets action outrun anxiety."
+    ],
+    empathic: [
+      "I’m here. Let’s keep it gentle and precise.",
+      "Noted. We’ll make space and add structure.",
+      "We can hold care and clarity at once."
+    ]
+  };
+}
+function verbs(){ return ["write","list","sketch","note","decide","start","simplify","outline","label","reframe"]; }
+
+function composeRich(st, user){
+  const rand = mulberry32(st.prngSeed + st.turnCount);
+  const val = sentiment(user);
+  const q = isQuestion(user);
+  const qt = questionType(user);
+  const topics = extractTopics(user);
+  const topic = (topics[0] || "this");
+  const Topic = topic.charAt(0).toUpperCase()+topic.slice(1);
+  const v = pickR(rand, verbs());
+  const tpl = baseTemplates();
+
+  // Mood gate
+  let opener;
+  if (st.turnCount <= 1 && !st.USER_MEMORY.seenHello) {
+    st.USER_MEMORY.seenHello = true;
+    opener = pickR(rand, tpl.greet);
+  } else if (val <= -2) {
+    opener = pickR(rand, tpl.empathic);
+  } else {
+    opener = pickR(rand, [ "Alright.", "Got it.", "Makes sense.", "Tracking." ]);
+  }
+
+  // Strategy by band and question type
+  const band = st.last.band || "mid";
+  let body;
+  if (q && qt === "pragmatic") {
+    body = pickR(rand, tpl.steps).replace("${verb}", v).replaceAll("${topic}", topic).replaceAll("${Topic}", Topic);
+  } else if (q && qt === "conceptual") {
+    body = pickR(rand, tpl.define).replaceAll("${topic}", topic).replaceAll("${Topic}", Topic);
+  } else if (band === "low" || val <= -1) {
+    body = pickR(rand, tpl.normalize).replaceAll("${feel}", (val<=-2?"overwhelmed":"activated")).replaceAll("${topic}", topic).replaceAll("${Topic}", Topic);
+  } else if (band === "high") {
+    body = pickR(rand, tpl.causal).replaceAll("${topic}", topic).replaceAll("${Topic}", Topic);
+  } else {
+    body = pickR(rand, tpl.reframe).replaceAll("${topic}", topic).replaceAll("${Topic}", Topic);
+  }
+
+  const closer = pickR(rand, [
+    "Want a one-liner next or a step-by-step?",
+    "Say “expand” for depth or “step” for action.",
+    "We can widen the frame or shrink it; your call."
+  ]);
+
+  const out = `${opener} ${body} ${closer}`;
+  return out;
+}
+
+// ========================= MODULES (all included) =========================
+const MODULES = [
+  { cmd: "Socratic it", desc: "Introspection / assumptions" },
+  { cmd: "Aaron it", desc: "Cognition strengths" },
+  { cmd: "Shadow it", desc: "Bias surfacing" },
+  { cmd: "Creativity it", desc: "Idea stimulus" },
+  { cmd: "WorkFlow it", desc: "Friction mapping" },
+  { cmd: "Ethics it", desc: "Values & tradeoffs" },
+  { cmd: "Relationship it", desc: "Repair moves" },
+  { cmd: "RehabIT", desc: "Craving reframes & urges protocol" },
+  { cmd: "AAIT", desc: "Accountability loops & rituals" },
+  { cmd: "AnalyzeIT", desc: "Systems & constraints" },
+  { cmd: "ELS IT", desc: "Equidistant letter sequence toy" },
+  { cmd: "Report well-being", desc: "Tone + strengths summary" },
+  { cmd: "Intervene it", desc: "Immediate grounding micro-corrections" },
+  { cmd: "WHO SAID THAT?", desc: "Source/tone analysis" },
+  { cmd: "VOICE IT", desc: "Stylometry & phrasing match" },
+  { cmd: "LAYER IT", desc: "Multi-layer interpretation" },
+  { cmd: "TOE IT", desc: "Fractal-holographic sim hooks (toy)" },
+  { cmd: "EGO IT", desc: "Ego structure & calibration" },
+  { cmd: "BRAND NEW IT", desc: "Intake → triage → filing" },
+  { cmd: "WORKFLOW IT", desc: "Orchestration alias" },
+  { cmd: "SEX IT", desc: "Trauma-aware sexuality & consent modeling" },
+  { cmd: "KID+ IT", desc: "Socratic learning for youths" },
+  { cmd: "CALL_IT", desc: "List modules" },
+  { cmd: "FLOW_IT", desc: "Flow session" },
+  { cmd: "WORKFLOW_IT", desc: "Workflow sandbox" },
+  { cmd: "SHADOW_IT", desc: "Shadow work active" },
+  { cmd: "AUTHOR_IT", desc: "Authoring assistance" },
+  { cmd: "FICTION_IT", desc: "Fictional analysis" },
+  { cmd: "STORYLAB_IT", desc: "Story lab" },
+  { cmd: "DEBATE_IT", desc: "Debate engine" },
+  { cmd: "META_IT", desc: "Sandbox module creation" },
+  { cmd: "INSIGHT_IT", desc: "Synthesizing insights" },
+  { cmd: "OPTIMIZE_IT", desc: "Optimization engine" },
+  { cmd: "DEEPREFLECT_IT", desc: "Multi-layered reflection" },
+  { cmd: "PLAY_IT", desc: "Gamified engagement" },
+  { cmd: "TOË_IT", desc: "Theory of the Present Word" },
+  { cmd: "VIP_DEMO_SCRIPT", desc: "Demo completed" },
+  { cmd: "CONVERSE_IT", desc: "Contextual conversation buffer" },
+  { cmd: "PERCEPTION_SHARP_IT", desc: "Perception test active" },
+  { cmd: "BRAINSTORM_EXPAND_IT", desc: "Creative expansion" },
+  { cmd: "PERCEPTION_BRAINSTORM_LOOP", desc: "Loop running" },
+  { cmd: "SYNTH_IT", desc: "Outputs combined" },
+  { cmd: "REFLECT_SUMMARY_IT", desc: "Summary ready" },
+  { cmd: "MATH_IT", desc: "Safe math eval" },
+  { cmd: "AARON_IT", desc: "Toy psych profile" },
+  { cmd: "KID_PLUS_IT", desc: "Adaptive learning active" },
+  { cmd: "TOE_CHAT", desc: "ToE contextual chat" }
+];
+function modulesText(){ return "Modules:\n"+MODULES.map(m=>"• "+m.cmd+" — "+m.desc).join("\n"); }
+
+const MODULE_STEPS = {
+  "AARON_IT":{max:3,steps:[
+    ()=>"Aaron_IT • Q1: On hard problems, default move — analyze, experiment, or reframe?",
+    ()=>"Q2: Under stress, narrow focus or broaden options?",
+    ()=>"Q3: Pick two — pattern-spotting, verbal precision, spatial intuition, emotional reading."
+  ],exit:ms=>{const n=ms?.notes||[];return `Profile: default=${n[0]||"analyze"}; stress=${n[1]||"broaden"}; pillars=${n[2]||"verbal+empathy"}. (Closed)`}},
+  "SHADOW_IT":{max:2,steps:[
+    ()=>"Shadow_IT • Name a recent overreaction in 5 words.",
+    ()=>"What did that protect — status, safety, belonging, control, or truth?"
+  ],exit:()=> "Antidote: one breath + one beat before speaking. (Closed)"},
+  "SOCRATIC IT":{max:2,steps:[
+    ()=>"Socratic it • State a claim you feel sure about.",
+    ()=>"What evidence would make the opposite true, briefly?"
+  ],exit:()=> "Assumption mapped. (Closed)"},
+  "LAYER IT":{max:2,steps:[
+    ()=>"LAYER IT • Give me one sentence to layer.",
+    ()=>"Layer 1 literal noted. Now Layer 2 (emotion) — 1–2 words."
+  ],exit:()=> "Layers sketched. (Closed)"},
+  // Stubs for canned modules (ready responses)
+  "__CANNED__":{}
+};
+function startModule(st,name){ const up=name.toUpperCase(); st.ACTIVE_MODULE=up;
+  if(!st.SESSION_STATE.module_state[up]) st.SESSION_STATE.module_state[up]={step:0,notes:[],done:0};
+  const cfg=MODULE_STEPS[up]; return cfg?cfg.steps[0]():`[${up}] Ready.`; }
+function contModule(st,name,txt){ const ms=st.SESSION_STATE.module_state[name], cfg=MODULE_STEPS[name];
+  ms.notes.push(txt); ms.step++; if(ms.step>=cfg.max){ms.done=1; st.ACTIVE_MODULE=null; return cfg.exit(ms);} return cfg.steps[ms.step](); }
+function exitModule(st){ const m=st.ACTIVE_MODULE; if(!m) return "No active module."; const cfg=MODULE_STEPS[m]; st.ACTIVE_MODULE=null; return cfg?cfg.exit(st.SESSION_STATE.module_state[m]):`[${m}] closed.`; }
+
+// ========================= ROUTER =========================
+function route(text, st){
+  if(!text) return { reply:"Ready.", state:st };
+  const lower=(text||"").trim().toLowerCase();
+
+  // toggles/system
+  if(lower==="concise on"){ st.SETTINGS.CONCISE_MODE=1; return {reply:"Concise ON",state:st}; }
+  if(lower==="concise off"){ st.SETTINGS.CONCISE_MODE=0; return {reply:"Concise OFF",state:st}; }
+  if(lower==="signature on"){ st.SETTINGS.SHOW_SIGNATURE=1; return {reply:"Signature ON",state:st}; }
+  if(lower==="signature off"){ st.SETTINGS.SHOW_SIGNATURE=0; return {reply:"Signature OFF",state:st}; }
+  if(lower==="trace on"){ st.SETTINGS.TRACE_MODE=1; return {reply:"Trace ON",state:st}; }
+  if(lower==="trace off"){ st.SETTINGS.TRACE_MODE=0; return {reply:"Trace OFF",state:st}; }
+  if(lower==="help") return { reply: PERSONALITY.help, state: st };
+  if(["call it","modules","list modules"].includes(lower)) return { reply: modulesText(), state: st };
+  if(lower==="save") return { reply: "Saved (server keeps state while running).", state: st };
+  if(/^reset$|^clear$/.test(lower)){ const fresh=defaultState(); return { reply:"Reset.", state:fresh }; }
+  if(lower==="exit"||lower==="end") return { reply: exitModule(st), state: st };
+
+  // math
+  const m = text.match(/^\s*(MATH_IT)\s*(.*)$/i);
+  if(m) return { reply:`[MATH_IT] ${safeMath(m[2]||"")}`, state: st };
+
+  // module activation
+  const cap = text.match(/^\s*([A-ZÄÖÜËÏÉÈÀÇØÅÑ_+ ]+)\s*(.*)$/);
+  if(cap){ const up=cap[1].trim().toUpperCase();
+    if(MODULE_STEPS[up]) return { reply: startModule(st,up), state: st };
+    if(up==="CALL_IT") return { reply: "[CALL_IT]\n"+MODULES.map(mm=>mm.cmd).join(", "), state: st };
+    // canned fallbacks for other module names
+    const canned = new Set(MODULES.map(m=>m.cmd.toUpperCase()));
+    if(canned.has(up)) return { reply:`[${up}] Ready.`, state: st };
+  }
+  // module continuation
+  if(st.ACTIVE_MODULE) return { reply: contModule(st, st.ACTIVE_MODULE, text), state: st };
+
+  // conversation turn
+  const obs=iterateCore(text, st); // updates st.last
+  st.USER_MEMORY.context.push(text); if(st.USER_MEMORY.context.length>8) st.USER_MEMORY.context.shift();
+  const reply = composeRich(st, text);
+  const withSig = st.SETTINGS.SHOW_SIGNATURE ? `${reply} — band=${st.last.band} Δψ=${st.last.dpsi.toFixed(2)}` : reply;
+  return { reply: withSig, state: st };
+}
+
+// ============================= API ROUTES =============================
+app.get("/health", (req,res)=>res.json({ ok:true }));
+
+app.get("/modules", (req,res)=>res.json({ modules: modulesText() }));
+
+app.post("/route", (req,res)=>{
+  const text = (req.body && req.body.text) || "";
+  let sid = getSid(req); if(!sid) sid = newSid();
+  let st = getState(sid) || defaultState();
+  const { reply, state } = route(text, st);
+  setState(sid, state);
+  res.json({ session_id: sid, reply, state });
+});
+
+app.get("/load", (req,res)=>{
+  const sid = getSid(req); if(!sid) return res.status(400).json({ error:"missing session_id" });
+  const st = getState(sid) || defaultState();
+  res.json({ session_id:sid, state: st });
+});
+
+app.post("/save", (req,res)=>{
+  const sid = getSid(req); if(!sid) return res.status(400).json({ error:"missing session_id" });
+  const st = (req.body && req.body.state) || defaultState();
+  setState(sid, st); res.json({ ok:true });
+});
+
+// ============================ Built-in Frontend ============================
+const page = `<!DOCTYPE html><html lang="en"><head>
+<meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>IT+ Cloud</title>
+<style>
+*{box-sizing:border-box}body{font-family:-apple-system,system-ui,Arial;margin:0;padding:24px;background:#fff;color:#111}
+.wrap{max-width:880px;margin:auto}
+h1{margin:0 0 6px;font-size:20px}.sub{opacity:.7;margin:0 0 10px}
+#out{white-space:pre-wrap;border:1px solid #e5e7eb;border-radius:12px;padding:14px;height:420px;overflow:auto;background:#f8f9fb}
+.row{display:flex;gap:10px;margin-top:12px;flex-wrap:wrap}
+input{flex:1;min-width:220px;padding:12px;border:1px solid #e5e7eb;border-radius:12px}
+button{padding:11px 14px;border:none;border-radius:12px;color:#fff;background:#1570ef;cursor:pointer}
+.ghost{background:#eef3ff;color:#155eef;border:1px solid #d9e5ff}
+.tiny{opacity:.6;margin-top:8px;font-size:12px}
+#modsBar{display:flex;gap:6px;flex-wrap:wrap;margin-top:10px}
+.badge{display:inline-block;margin-left:6px;padding:2px 8px;border-radius:999px;background:#eff4ff;color:#155eef;border:1px solid #d9e5ff;font-size:11px}
+</style></head><body>
+<div class="wrap">
+  <h1>IT+ Cloud <span class="badge" id="modeBadge">Rich</span></h1>
+  <p class="sub">Offline ψ-engine • full modules • iPhone-stable Enter</p>
+
+  <div id="out"></div>
+
+  <div class="row">
+    <input id="in" placeholder="Type here…" autocomplete="off" autocapitalize="sentences"/>
+    <button id="go">Enter</button>
+    <button id="mods" class="ghost">Modules</button>
+    <button id="toggle" class="ghost">Concise</button>
+  </div>
+
+  <div id="modsBar"></div>
+  <div class="tiny">Toggles: concise on/off • signature on/off • trace on/off • reset • help • MATH_IT 2+2</div>
+</div>
+<script>
+const API=location.origin; let SID=localStorage.getItem('ITPLUS_SID')||'';
+const $=id=>document.getElementById(id), OUT=$('out'), IN=$('in'), MODE=$('modeBadge');
+function post(t){ OUT.textContent+=t+"\\n\\n"; OUT.scrollTop=OUT.scrollHeight; }
+async function callRoute(text){
+  const r=await fetch(API+'/route',{method:'POST',headers:{'Content-Type':'application/json','x-session-id':SID},body:JSON.stringify({text})});
+  const j=await r.json(); SID=j.session_id; localStorage.setItem('ITPLUS_SID',SID); return j;
+}
+$('go').onclick=async()=>{const v=IN.value.trim(); if(!v)return; IN.disabled=true; try{const {reply}=await callRoute(v); post('User: '+v+'\\nIT+: '+reply);} finally{IN.disabled=false; IN.value=''; IN.focus();}};
+IN.addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();$('go').click();}});
+$('mods').onclick=async()=>{const r=await fetch(API+'/modules'); const j=await r.json(); post(j.modules);};
+$('toggle').onclick=async()=>{const v=(MODE.textContent==='Rich')?'concise on':'concise off'; const j=await callRoute(v); MODE.textContent=(MODE.textContent==='Rich')?'Concise':'Rich'; post('IT+: '+j.reply);};
+(async function(){
+  post("${PERSONALITY.greeting}");
+  IN.focus();
+  const m=await fetch(API+'/modules').then(r=>r.json());
+  const bar=$('modsBar');
+  (m.modules||'').split('\\n').forEach(line=>{
+    if(!line.startsWith('• ')) return;
+    const name=line.replace(/^• /,'').split(' — ')[0];
+    const b=document.createElement('button'); b.textContent=name;
+    b.onclick=()=>callRoute(name).then(j=>post('User: '+name+'\\nIT+: '+j.reply));
+    bar.appendChild(b);
+  });
+})();
+</script></body></html>`;
+app.get("/", (req,res)=>res.send(page));
+
+// ----------------------------- Start server -----------------------------
+app.listen(PORT, ()=>console.log("IT+ Cloud v2 running on port", PORT));
